@@ -17,7 +17,6 @@ from google.genai.errors import APIError
 st.set_page_config(page_title="SQOODS PRIME", page_icon=":material/bolt:", layout="centered")
 
 MAX_IMAGE_SIDE = 1280
-DAILY_USER_LIMIT = 50
 DB_PATH = "sqoods_prime.db"
 
 STUDY_MODES = {
@@ -39,7 +38,7 @@ STUDY_MODES = {
     ),
 }
 
-# --- SPACIOUS EXECUTIVE UI POLISH ---
+# --- SPACIOUS EXECUTIVE UI POLISH + ROTATING THINKING RING ---
 st.markdown(
     """
     <style>
@@ -60,6 +59,68 @@ st.markdown(
         div[data-testid="stVerticalBlock"] > div:has(> div[data-testid="stHorizontalBlock"]) {
             margin-bottom: 0.25rem;
         }
+        .hero-greeting-box {
+            padding: 2.25rem 1.25rem 1.75rem 1.25rem;
+            text-align: center;
+            border-radius: 18px;
+            background: linear-gradient(135deg, rgba(37,99,235,0.08), rgba(14,165,233,0.05));
+            border: 1px solid rgba(148,163,184,0.24);
+            margin: 1rem 0 1.25rem 0;
+        }
+        .hero-greeting-title {
+            font-size: 1.65rem;
+            font-weight: 800;
+            letter-spacing: 0.04em;
+            line-height: 1.3;
+            margin-bottom: 0.35rem;
+        }
+        .hero-greeting-sub {
+            font-size: 0.92rem;
+            opacity: 0.75;
+        }
+        @keyframes sqoods-spin {
+            0% { transform: rotate(0deg); }
+            100% { transform: rotate(360deg); }
+        }
+        @keyframes sqoods-pulse {
+            0%, 100% { opacity: 0.78; }
+            50% { opacity: 1; }
+        }
+        .sqoods-thinking-card {
+            display: inline-flex;
+            align-items: center;
+            gap: 14px;
+            padding: 12px 18px;
+            border-radius: 14px;
+            background: rgba(15, 23, 42, 0.04);
+            border: 1px solid rgba(148, 163, 184, 0.28);
+            margin: 6px 0 10px 0;
+        }
+        .sqoods-color-ring {
+            width: 26px;
+            height: 26px;
+            border-radius: 50%;
+            background: conic-gradient(
+                from 0deg,
+                #3b82f6,
+                #06b6d4,
+                #10b981,
+                #f59e0b,
+                #ec4899,
+                #8b5cf6,
+                #3b82f6
+            );
+            -webkit-mask: radial-gradient(farthest-side, transparent calc(100% - 4px), #000 0);
+            mask: radial-gradient(farthest-side, transparent calc(100% - 4px), #000 0);
+            animation: sqoods-spin 0.85s linear infinite;
+            flex-shrink: 0;
+        }
+        .sqoods-thinking-text {
+            font-size: 0.92rem;
+            font-weight: 600;
+            letter-spacing: 0.02em;
+            animation: sqoods-pulse 1.5s ease-in-out infinite;
+        }
         @media (max-width: 640px) {
             .block-container {
                 padding-top: 1.25rem;
@@ -68,6 +129,9 @@ st.markdown(
             }
             h1 {
                 font-size: 1.55rem !important;
+            }
+            .hero-greeting-title {
+                font-size: 1.3rem !important;
             }
         }
     </style>
@@ -94,12 +158,20 @@ def get_clean_secret(name: str, strip_spaces: bool = True) -> str:
     return cleaned.strip()
 
 
+def is_google_oauth_configured() -> bool:
+    try:
+        auth_cfg = st.secrets.get("auth", {})
+        return bool(auth_cfg and auth_cfg.get("client_id") and auth_cfg.get("client_secret"))
+    except Exception:
+        return False
+
+
 ADMIN_USER = get_clean_secret("ADMIN_USERNAME", strip_spaces=False).lower()
 ADMIN_PASS = get_clean_secret("ADMIN_PASSWORD", strip_spaces=False)
 OWNER_KEY = get_clean_secret("OWNER_KEY", strip_spaces=False)
 
 
-# --- DATABASE (SQLITE) HELPERS ---
+# --- DATABASE (STREAMLIT STORAGE SQLITE) HELPERS ---
 def get_conn():
     conn = sqlite3.connect(DB_PATH, check_same_thread=False)
     conn.row_factory = sqlite3.Row
@@ -114,6 +186,8 @@ def init_db():
         CREATE TABLE IF NOT EXISTS users (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             username TEXT UNIQUE NOT NULL,
+            display_name TEXT NOT NULL DEFAULT '',
+            auth_provider TEXT NOT NULL DEFAULT 'local',
             password_hash TEXT NOT NULL,
             salt TEXT NOT NULL,
             last_login TEXT,
@@ -124,6 +198,8 @@ def init_db():
         """
     )
     for alter_sql in [
+        "ALTER TABLE users ADD COLUMN display_name TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE users ADD COLUMN auth_provider TEXT NOT NULL DEFAULT 'local'",
         "ALTER TABLE users ADD COLUMN last_login TEXT",
         "ALTER TABLE users ADD COLUMN is_active INTEGER NOT NULL DEFAULT 1",
         "ALTER TABLE users ADD COLUMN daily_count INTEGER NOT NULL DEFAULT 0",
@@ -167,29 +243,104 @@ def ensure_owner_account():
     pw_hash = hash_password(ADMIN_PASS, salt)
     ts = now_timestamp()
     today = today_str()
+    default_owner_name = ADMIN_USER.title()
 
     conn = get_conn()
     cur = conn.cursor()
-    cur.execute("SELECT id FROM users WHERE username = ?", (ADMIN_USER,))
-    exists = cur.fetchone()
-    if exists:
+    cur.execute("SELECT id, display_name FROM users WHERE username = ?", (ADMIN_USER,))
+    row = cur.fetchone()
+    if row:
+        existing_name = (row["display_name"] or "").strip() or default_owner_name
         cur.execute(
-            "UPDATE users SET password_hash = ?, salt = ?, is_active = 1 WHERE username = ?",
-            (pw_hash, salt, ADMIN_USER),
+            "UPDATE users SET password_hash = ?, salt = ?, is_active = 1, display_name = ? WHERE username = ?",
+            (pw_hash, salt, existing_name, ADMIN_USER),
         )
     else:
         cur.execute(
             """
-            INSERT INTO users (username, password_hash, salt, last_login, is_active, daily_count, daily_date)
-            VALUES (?, ?, ?, ?, 1, 0, ?)
+            INSERT INTO users (username, display_name, auth_provider, password_hash, salt, last_login, is_active, daily_count, daily_date)
+            VALUES (?, ?, 'local', ?, ?, ?, 1, 0, ?)
             """,
-            (ADMIN_USER, pw_hash, salt, ts, today),
+            (ADMIN_USER, default_owner_name, pw_hash, salt, ts, today),
         )
         default_sessions = [{"title": "Chat 1", "pinned": False, "messages": []}]
         cur.execute(
             "INSERT OR IGNORE INTO user_chats (username, sessions_json, current_idx) VALUES (?, ?, 0)",
             (ADMIN_USER, json.dumps(default_sessions)),
         )
+    conn.commit()
+    conn.close()
+
+
+def sync_google_user(email: str) -> tuple[bool, str]:
+    """Create or update a user authenticated via Google Sign-In."""
+    clean_email = email.strip().lower()
+    if not clean_email:
+        return False, "Google account email not returned."
+
+    ts = now_timestamp()
+    today = today_str()
+    conn = get_conn()
+    cur = conn.cursor()
+    cur.execute("SELECT is_active FROM users WHERE username = ?", (clean_email,))
+    row = cur.fetchone()
+
+    if row:
+        if int(row["is_active"] if row["is_active"] is not None else 1) == 0:
+            conn.close()
+            return False, "This account has been disabled by the administrator."
+        cur.execute(
+            "UPDATE users SET last_login = ?, auth_provider = 'google' WHERE username = ?",
+            (ts, clean_email),
+        )
+    else:
+        salt = os.urandom(16).hex()
+        pw_hash = hash_password(os.urandom(24).hex(), salt)
+        cur.execute(
+            """
+            INSERT INTO users (username, display_name, auth_provider, password_hash, salt, last_login, is_active, daily_count, daily_date)
+            VALUES (?, '', 'google', ?, ?, ?, 1, 0, ?)
+            """,
+            (clean_email, pw_hash, salt, ts, today),
+        )
+        default_sessions = [{"title": "Chat 1", "pinned": False, "messages": []}]
+        cur.execute(
+            "INSERT OR IGNORE INTO user_chats (username, sessions_json, current_idx) VALUES (?, ?, 0)",
+            (clean_email, json.dumps(default_sessions)),
+        )
+    conn.commit()
+    conn.close()
+    return True, "Authenticated via Google."
+
+
+def get_display_name(username: str) -> str:
+    if not username:
+        return ""
+    if username == "dev_tester":
+        return "Developer"
+    conn = get_conn()
+    cur = conn.cursor()
+    cur.execute("SELECT display_name FROM users WHERE username = ?", (username.lower(),))
+    row = cur.fetchone()
+    conn.close()
+    if not row:
+        return ""
+    return (row["display_name"] or "").strip()
+
+
+def set_display_name(username: str, new_name: str):
+    clean_name = new_name.strip()[:32]
+    if not clean_name:
+        return
+    if username == "dev_tester":
+        st.session_state.dev_display_name = clean_name
+        return
+    conn = get_conn()
+    cur = conn.cursor()
+    cur.execute(
+        "UPDATE users SET display_name = ? WHERE username = ?",
+        (clean_name, username.lower()),
+    )
     conn.commit()
     conn.close()
 
@@ -211,14 +362,14 @@ def register_user(username: str, password: str) -> tuple[bool, str]:
     try:
         cur.execute(
             """
-            INSERT INTO users (username, password_hash, salt, last_login, is_active, daily_count, daily_date)
-            VALUES (?, ?, ?, ?, 1, 0, ?)
+            INSERT INTO users (username, display_name, auth_provider, password_hash, salt, last_login, is_active, daily_count, daily_date)
+            VALUES (?, '', 'local', ?, ?, ?, 1, 0, ?)
             """,
             (clean_user, pw_hash, salt, ts, today),
         )
         default_sessions = [{"title": "Chat 1", "pinned": False, "messages": []}]
         cur.execute(
-            "INSERT INTO user_chats (username, sessions_json, current_idx) VALUES (?, ?, 0)",
+            "INSERT OR IGNORE INTO user_chats (username, sessions_json, current_idx) VALUES (?, ?, 0)",
             (clean_user, json.dumps(default_sessions)),
         )
         conn.commit()
@@ -270,44 +421,14 @@ def is_user_active(username: str) -> bool:
     return int(row["is_active"] if row["is_active"] is not None else 1) == 1
 
 
-def get_daily_usage(username: str) -> tuple[int, str]:
-    today = today_str()
-    conn = get_conn()
-    cur = conn.cursor()
-    cur.execute("SELECT daily_count, daily_date FROM users WHERE username = ?", (username.lower(),))
-    row = cur.fetchone()
-    conn.close()
-    if not row:
-        return 0, today
-    saved_date = row["daily_date"] or today
-    count = int(row["daily_count"] or 0) if saved_date == today else 0
-    return count, today
-
-
-def check_and_consume_quota(username: str, is_owner_user: bool) -> tuple[bool, str]:
-    """Allow unlimited requests for owner; enforce DAILY_USER_LIMIT for standard users."""
+def check_user_allowed(username: str, is_owner_user: bool) -> tuple[bool, str]:
+    """Allow unlimited messages inside SQOODS PRIME for all active users."""
     if is_owner_user or username == "dev_tester":
         return True, ""
 
     if not is_user_active(username):
         return False, "Your account is currently disabled."
 
-    count, today = get_daily_usage(username)
-    if count >= DAILY_USER_LIMIT:
-        return False, f"Daily limit reached ({DAILY_USER_LIMIT}/{DAILY_USER_LIMIT} messages for today). Try again tomorrow."
-
-    conn = get_conn()
-    cur = conn.cursor()
-    cur.execute(
-        """
-        UPDATE users
-        SET daily_count = ?, daily_date = ?
-        WHERE username = ?
-        """,
-        (count + 1, today, username.lower()),
-    )
-    conn.commit()
-    conn.close()
     return True, ""
 
 
@@ -331,12 +452,11 @@ def count_user_total_messages(username: str) -> int:
 
 
 def get_all_users_admin() -> list[dict]:
-    """Fetch all registered users with login, status, daily usage, and total messages (admin only)."""
-    today = today_str()
+    """Fetch all registered users with login, status, and total messages (admin only)."""
     conn = get_conn()
     cur = conn.cursor()
     cur.execute(
-        "SELECT username, last_login, is_active, daily_count, daily_date FROM users ORDER BY last_login DESC, id DESC"
+        "SELECT username, display_name, auth_provider, last_login, is_active FROM users ORDER BY last_login DESC, id DESC"
     )
     rows = cur.fetchall()
     conn.close()
@@ -345,12 +465,13 @@ def get_all_users_admin() -> list[dict]:
     for r in rows:
         uname = r["username"]
         active_flag = int(r["is_active"] if r["is_active"] is not None else 1) == 1
-        d_count = int(r["daily_count"] or 0) if (r["daily_date"] == today) else 0
         results.append({
             "username": uname,
+            "name": (r["display_name"] or "-"),
+            "login_via": (r["auth_provider"] or "local").capitalize(),
             "status": "Active" if active_flag else "Disabled",
             "is_active": active_flag,
-            "today_msgs": f"{d_count}/{DAILY_USER_LIMIT}",
+            "limit": "Unlimited",
             "total_msgs": count_user_total_messages(uname),
             "last_login": r["last_login"] or "Never",
         })
@@ -459,6 +580,8 @@ ensure_owner_account()
 # --- SESSION STATE INITIALIZATION ---
 if "auth_user" not in st.session_state:
     st.session_state.auth_user = None
+if "auth_method" not in st.session_state:
+    st.session_state.auth_method = "local"
 if "sessions" not in st.session_state:
     st.session_state.sessions = [{"title": "Chat 1", "pinned": False, "messages": []}]
 if "current_session_idx" not in st.session_state:
@@ -469,6 +592,10 @@ if "renaming_idx" not in st.session_state:
     st.session_state.renaming_idx = None
 if "show_restore" not in st.session_state:
     st.session_state.show_restore = False
+if "edit_name_mode" not in st.session_state:
+    st.session_state.edit_name_mode = False
+if "dev_display_name" not in st.session_state:
+    st.session_state.dev_display_name = "Developer"
 if "admin_mode" not in st.session_state:
     st.session_state.admin_mode = False
 if "study_mode" not in st.session_state:
@@ -477,6 +604,32 @@ if "chat_search_query" not in st.session_state:
     st.session_state.chat_search_query = ""
 if "trigger_regenerate" not in st.session_state:
     st.session_state.trigger_regenerate = False
+if "quick_followup" not in st.session_state:
+    st.session_state.quick_followup = ""
+if "greeting_idx" not in st.session_state:
+    st.session_state.greeting_idx = random.choice([0, 1])
+
+# --- GOOGLE OAUTH CALLBACK SYNC (st.user) ---
+google_oauth_ready = is_google_oauth_configured()
+if not st.session_state.auth_user and google_oauth_ready:
+    try:
+        if getattr(st.user, "is_logged_in", False):
+            g_email = (getattr(st.user, "email", "") or "").strip().lower()
+            if g_email:
+                ok, msg = sync_google_user(g_email)
+                if ok:
+                    st.session_state.auth_user = g_email
+                    st.session_state.auth_method = "google"
+                    st.session_state.edit_name_mode = False
+                    st.session_state.admin_mode = False
+                    loaded_s, loaded_i = load_user_chats(g_email)
+                    st.session_state.sessions = loaded_s
+                    st.session_state.current_session_idx = loaded_i
+                    st.rerun()
+                else:
+                    st.error(msg)
+    except Exception:
+        pass
 
 # --- OWNER SECRET URL SHORTCUT (?owner=YOUR_OWNER_KEY) ---
 if not st.session_state.auth_user and OWNER_KEY and ADMIN_USER:
@@ -484,6 +637,8 @@ if not st.session_state.auth_user and OWNER_KEY and ADMIN_USER:
     if provided_owner_key and provided_owner_key == OWNER_KEY:
         ensure_owner_account()
         st.session_state.auth_user = ADMIN_USER
+        st.session_state.auth_method = "local"
+        st.session_state.edit_name_mode = False
         st.session_state.admin_mode = False
         loaded_s, loaded_i = load_user_chats(ADMIN_USER)
         st.session_state.sessions = loaded_s
@@ -494,35 +649,47 @@ if not st.session_state.auth_user and OWNER_KEY and ADMIN_USER:
 # --- DEV QUERY-PARAM BYPASS (?dev=1) ---
 if not st.session_state.auth_user and st.query_params.get("dev") == "1":
     st.session_state.auth_user = "dev_tester"
+    st.session_state.auth_method = "local"
+    st.session_state.edit_name_mode = False
     loaded_s, loaded_i = load_user_chats("dev_tester")
     st.session_state.sessions = loaded_s
     st.session_state.current_session_idx = loaded_i
     st.rerun()
 
-# --- MANDATORY STARTUP ACCOUNT GATE ---
+# --- 1. MANDATORY STARTUP ACCOUNT GATE ---
 if not st.session_state.auth_user:
     st.markdown(
         "<style>[data-testid='stSidebar'], [data-testid='stSidebarCollapseButton'] {display: none !important;}</style>",
         unsafe_allow_html=True,
     )
     st.title(":material/bolt: SQOODS PRIME")
-    st.caption("Anish Shaikh")
-    st.markdown("<div style='height: 12px;'></div>", unsafe_allow_html=True)
+    st.caption("Created by Anish Shaikh • Sign in with your account or Google Gmail")
+    st.markdown("<div style='height: 10px;'></div>", unsafe_allow_html=True)
+
+    if google_oauth_ready:
+        if st.button(":material/mail: Continue with Google (Gmail)", use_container_width=True, type="primary"):
+            st.login()
+        st.markdown(
+            "<div style='text-align:center; font-size:0.82rem; opacity:0.65; margin: 10px 0;'>— OR USE SQOODS ACCOUNT —</div>",
+            unsafe_allow_html=True,
+        )
 
     tab_in, tab_up = st.tabs([":material/login: Sign In", ":material/person_add: Register"])
 
     with tab_in:
         st.markdown("<div style='height: 8px;'></div>", unsafe_allow_html=True)
         with st.form("login_form", border=False):
-            in_user = st.text_input("Username", key="start_login_user")
+            in_user = st.text_input("Username or Gmail", key="start_login_user")
             in_pass = st.text_input("Password", type="password", key="start_login_pass")
             st.markdown("<div style='height: 8px;'></div>", unsafe_allow_html=True)
-            submitted_in = st.form_submit_button(":material/login:", use_container_width=True, type="primary")
+            submitted_in = st.form_submit_button(":material/login: Sign In", use_container_width=True, type="primary")
         if submitted_in:
             ok, msg = authenticate_user(in_user, in_pass)
             if ok:
                 clean_u = in_user.strip().lower()
                 st.session_state.auth_user = clean_u
+                st.session_state.auth_method = "local"
+                st.session_state.edit_name_mode = False
                 st.session_state.admin_mode = False
                 loaded_s, loaded_i = load_user_chats(clean_u)
                 st.session_state.sessions = loaded_s
@@ -534,16 +701,18 @@ if not st.session_state.auth_user:
     with tab_up:
         st.markdown("<div style='height: 8px;'></div>", unsafe_allow_html=True)
         with st.form("register_form", border=False):
-            up_user = st.text_input("Username", key="start_reg_user")
-            up_pass = st.text_input("Password", type="password", key="start_reg_pass")
+            up_user = st.text_input("Choose a Username", key="start_reg_user")
+            up_pass = st.text_input("Create Password", type="password", key="start_reg_pass")
             st.caption("By registering, you agree that chats may be reviewed by the app owner for moderation and quality.")
             st.markdown("<div style='height: 4px;'></div>", unsafe_allow_html=True)
-            submitted_up = st.form_submit_button(":material/person_add:", use_container_width=True, type="primary")
+            submitted_up = st.form_submit_button(":material/person_add: Create Account", use_container_width=True, type="primary")
         if submitted_up:
             ok, msg = register_user(up_user, up_pass)
             if ok:
                 clean_u = up_user.strip().lower()
                 st.session_state.auth_user = clean_u
+                st.session_state.auth_method = "local"
+                st.session_state.edit_name_mode = False
                 st.session_state.admin_mode = False
                 st.session_state.sessions = [{"title": "Chat 1", "pinned": False, "messages": []}]
                 st.session_state.current_session_idx = 0
@@ -558,17 +727,84 @@ is_owner = bool(ADMIN_USER) and (st.session_state.auth_user == ADMIN_USER)
 if not is_owner and not is_user_active(st.session_state.auth_user):
     st.error("Your account has been disabled by the administrator.")
     if st.button(":material/logout: Sign Out"):
+        was_google = st.session_state.auth_method == "google"
         st.session_state.auth_user = None
+        if was_google and google_oauth_ready:
+            st.logout()
         st.rerun()
     st.stop()
 
-# --- 1. SIDEBAR ---
+# --- 2. POST-LOGIN DISPLAY NAME PROMPT ---
+user_display_name = (
+    st.session_state.dev_display_name
+    if st.session_state.auth_user == "dev_tester"
+    else get_display_name(st.session_state.auth_user)
+)
+if not user_display_name:
+    st.markdown(
+        "<style>[data-testid='stSidebar'], [data-testid='stSidebarCollapseButton'] {display: none !important;}</style>",
+        unsafe_allow_html=True,
+    )
+    st.title(":material/bolt: SQOODS PRIME")
+    st.subheader("Welcome! What should we call you?")
+    st.caption(f"Signed in as `{st.session_state.auth_user}` • Enter your preferred display name for personalized greetings.")
+
+    suggested_name = ""
+    if google_oauth_ready and st.session_state.auth_method == "google":
+        suggested_name = (getattr(st.user, "name", "") or "").strip()
+
+    with st.form("display_name_form", border=True):
+        chosen_name = st.text_input(
+            "Your Name",
+            value=suggested_name,
+            placeholder="e.g., Anish, Riya, Alex...",
+            max_chars=32,
+        )
+        save_name_btn = st.form_submit_button(":material/arrow_forward: Continue to SQOODS PRIME", use_container_width=True, type="primary")
+    if save_name_btn:
+        if len(chosen_name.strip()) < 2:
+            st.warning("Please enter at least 2 characters for your name.")
+        else:
+            set_display_name(st.session_state.auth_user, chosen_name)
+            st.rerun()
+    st.stop()
+
+# --- 3. SIDEBAR ---
 st.sidebar.title(":material/bolt: SQOODS PRIME")
-st.sidebar.caption(f":material/account_circle: {st.session_state.auth_user}" + (" (Owner)" if is_owner else ""))
+st.sidebar.caption(f":material/account_circle: {user_display_name}" + (" (Owner)" if is_owner else ""))
+st.sidebar.caption(f"`{st.session_state.auth_user}`")
+
+if st.sidebar.button(":material/edit: Edit Name", key="sidebar_edit_name_btn", use_container_width=True):
+    st.session_state.edit_name_mode = not st.session_state.edit_name_mode
+    st.rerun()
+
+if st.session_state.edit_name_mode:
+    with st.sidebar.form("sidebar_edit_name_form", clear_on_submit=False):
+        updated_name = st.text_input(
+            "Display Name",
+            value=user_display_name,
+            max_chars=32,
+            label_visibility="collapsed",
+        )
+        en_c1, en_c2 = st.columns(2, gap="small")
+        with en_c1:
+            save_en = st.form_submit_button(":material/check: Save", use_container_width=True, type="primary")
+        with en_c2:
+            cancel_en = st.form_submit_button(":material/close:", use_container_width=True)
+
+    if save_en:
+        if len(updated_name.strip()) < 2:
+            st.sidebar.warning("Enter at least 2 characters.")
+        else:
+            set_display_name(st.session_state.auth_user, updated_name)
+            st.session_state.edit_name_mode = False
+            st.rerun()
+    if cancel_en:
+        st.session_state.edit_name_mode = False
+        st.rerun()
 
 if not is_owner and st.session_state.auth_user != "dev_tester":
-    used_today, _ = get_daily_usage(st.session_state.auth_user)
-    st.sidebar.caption(f":material/bolt: Today's limit: {used_today}/{DAILY_USER_LIMIT}")
+    st.sidebar.caption(":material/all_inclusive: Messages: Unlimited")
 
 st.sidebar.markdown("<div style='height: 8px;'></div>", unsafe_allow_html=True)
 
@@ -583,6 +819,7 @@ top_s1, top_s2 = st.sidebar.columns(2, gap="small")
 with top_s1:
     if st.button(":material/add:", use_container_width=True, help="New Chat"):
         st.session_state.admin_mode = False
+        st.session_state.greeting_idx = 1 - st.session_state.greeting_idx
         st.session_state.sessions.append({"title": f"Chat {len(st.session_state.sessions) + 1}", "pinned": False, "messages": []})
         st.session_state.current_session_idx = len(st.session_state.sessions) - 1
         st.session_state.sessions, st.session_state.current_session_idx = sort_sessions_keep_active(
@@ -598,12 +835,17 @@ with top_s2:
             st.session_state.sessions,
             st.session_state.current_session_idx,
         )
+        was_google = st.session_state.auth_method == "google"
         st.session_state.auth_user = None
+        st.session_state.auth_method = "local"
+        st.session_state.edit_name_mode = False
         st.session_state.admin_mode = False
         st.session_state.sessions = [{"title": "Chat 1", "pinned": False, "messages": []}]
         st.session_state.current_session_idx = 0
         st.session_state.renaming_idx = None
         st.session_state.show_restore = False
+        if was_google and google_oauth_ready:
+            st.logout()
         st.rerun()
 
 st.sidebar.markdown("<div style='height: 4px;'></div>", unsafe_allow_html=True)
@@ -757,8 +999,10 @@ if is_owner and st.session_state.admin_mode:
     table_rows = [
         {
             "username": u["username"],
+            "name": u["name"],
+            "login_via": u["login_via"],
             "status": u["status"],
-            "today_msgs": u["today_msgs"],
+            "limit": u["limit"],
             "total_msgs": u["total_msgs"],
             "last_login": u["last_login"],
         }
@@ -814,7 +1058,7 @@ if is_owner and st.session_state.admin_mode:
                         st.markdown(msg["content"])
     st.stop()
 
-# --- 2. API KEY SETUP ---
+# --- 4. API KEY SETUP ---
 api_key = get_clean_secret("GEMINI_API_KEY", strip_spaces=True)
 
 if not api_key:
@@ -824,11 +1068,12 @@ if not api_key:
 client = genai.Client(api_key=api_key, http_options={"api_version": "v1beta"})
 MODEL_CANDIDATES = ["gemini-2.5-flash", "gemini-3.5-flash-lite"]
 
-BASE_SYSTEM_PROMPT = """
+BASE_SYSTEM_PROMPT = f"""
 You are SQOODS PRIME, an intelligent, warm, and deeply thoughtful AI assistant created by Anish Shaikh.
+- User Profile: You are speaking with {user_display_name}. Address them warmly by their name when natural.
 - Identity: If asked your name, state you are SQOODS PRIME. If asked who created you, credit Anish Shaikh.
 - Tone & Friendliness: Always communicate in a friendly, encouraging, approachable, and respectful tone—like a smart, supportive study partner and mentor.
-- Scientific & Academic Depth: When asked complex, technical, or professor-level questions, think deeply step-by-step and give accurate, clear explanations with intuition, mechanisms, and formulas where helpful.
+- Reasoning Quality: Before answering complex questions, break down the core mechanism step-by-step, verify calculations or logic, highlight common mistakes, and present a crisp, crystal-clear explanation.
 - Vision & Images: When users attach images, diagrams, or handwritten problems, inspect them carefully and explain every step clearly without disclaimers about lacking eyes or needing OCR.
 """
 
@@ -912,8 +1157,20 @@ def build_token_efficient_contents(messages: list, effective_prompt: str) -> lis
     return gemini_contents
 
 
+def render_rotating_thinking(placeholder, label: str = "SQOODS PRIME is reasoning..."):
+    placeholder.markdown(
+        f"""
+        <div class="sqoods-thinking-card">
+            <div class="sqoods-color-ring"></div>
+            <div class="sqoods-thinking-text">{label}</div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
 def generate_with_resilience(contents_payload, enable_search: bool = True, mode_name: str = "Friendly & Deep", max_retries: int = 3):
-    """Use deeper thinking on primary model, with backoff+jitter on 429 and fallback on 503."""
+    """Fallback non-streaming generator with retry + model fallback."""
     base_delay = 2
     tools = [{"google_search": {}}] if enable_search else None
     sys_prompt = get_effective_system_prompt(mode_name)
@@ -962,7 +1219,57 @@ def generate_with_resilience(contents_payload, enable_search: bool = True, mode_
     raise last_error
 
 
-# --- 3. SPACIOUS HEADER WITH STUDY MODE, SEARCH TOGGLE & EXPORT ---
+def stream_and_render_reply(contents_payload, enable_search: bool, mode_name: str) -> str:
+    """Display the rotating color ring while reasoning, then stream words live."""
+    thinking_slot = st.empty()
+    render_rotating_thinking(thinking_slot, f"SQOODS PRIME is reasoning ({mode_name})...")
+    reply_slot = st.empty()
+    full_reply = ""
+
+    tools = [{"google_search": {}}] if enable_search else None
+    sys_prompt = get_effective_system_prompt(mode_name)
+    budget = 20480 if mode_name == "Professor Rigor" else 16384
+
+    try:
+        stream = client.models.generate_content_stream(
+            model=MODEL_CANDIDATES[0],
+            contents=contents_payload,
+            config=types.GenerateContentConfig(
+                system_instruction=sys_prompt,
+                tools=tools,
+                temperature=0.65,
+                thinking_config=types.ThinkingConfig(thinking_budget=budget),
+            ),
+        )
+        for chunk in stream:
+            if chunk.text:
+                if not full_reply:
+                    thinking_slot.empty()
+                full_reply += chunk.text
+                reply_slot.markdown(full_reply + " ▌")
+    except Exception:
+        if not full_reply:
+            response = generate_with_resilience(
+                contents_payload,
+                enable_search=enable_search,
+                mode_name=mode_name,
+            )
+            full_reply = response.text
+
+    thinking_slot.empty()
+    if not full_reply:
+        response = generate_with_resilience(
+            contents_payload,
+            enable_search=enable_search,
+            mode_name=mode_name,
+        )
+        full_reply = response.text
+
+    reply_slot.markdown(full_reply)
+    return full_reply
+
+
+# --- 5. SPACIOUS HEADER WITH STUDY MODE, SEARCH TOGGLE & EXPORT ---
 title_col, search_col, dl_col = st.columns([5.8, 1.1, 0.85], gap="medium", vertical_alignment="center")
 with title_col:
     st.title(":material/bolt: SQOODS PRIME")
@@ -998,7 +1305,25 @@ st.selectbox(
 
 st.markdown("<div style='height: 10px;'></div>", unsafe_allow_html=True)
 
-# --- 4. SPACIOUS CHATBOX WITH CRISP INLINE SVG TOOLBAR ---
+# --- PERSONALIZED HERO GREETING ON EMPTY CHAT ---
+if not messages:
+    upper_name = user_display_name.upper()
+    greetings = [
+        f"WHATS YOUR VIBE... {upper_name}",
+        f"THE MIC IS YOURS... {upper_name}",
+    ]
+    chosen_greeting = greetings[st.session_state.greeting_idx % len(greetings)]
+    st.markdown(
+        f"""
+        <div class="hero-greeting-box">
+            <div class="hero-greeting-title">{chosen_greeting}</div>
+            <div class="hero-greeting-sub">Ask a question, upload a problem photo, or tap the mic below to begin.</div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+# --- 6. SPACIOUS CHATBOX WITH CRISP INLINE SVG TOOLBAR ---
 SVG_COPY = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>'
 SVG_CHECK = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="#16a34a" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>'
 SVG_SHARE = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><line x1="8.59" y1="13.51" x2="15.42" y2="17.49"/><line x1="15.41" y1="6.51" x2="8.59" y2="10.49"/></svg>'
@@ -1121,9 +1446,23 @@ for i, message in enumerate(messages):
             components.html(toolbar_html, height=46)
 
             if i == len(messages) - 1:
-                if st.button(":material/refresh: Regenerate", key=f"regen_btn_{i}"):
-                    st.session_state.trigger_regenerate = True
-                    st.rerun()
+                fc1, fc2, fc3, fc4 = st.columns(4, gap="small")
+                with fc1:
+                    if st.button(":material/refresh: Retry", key=f"regen_btn_{i}", use_container_width=True):
+                        st.session_state.trigger_regenerate = True
+                        st.rerun()
+                with fc2:
+                    if st.button(":material/lightbulb: Simpler", key=f"simp_btn_{i}", use_container_width=True):
+                        st.session_state.quick_followup = "Explain that again much more simply with an everyday analogy."
+                        st.rerun()
+                with fc3:
+                    if st.button(":material/quiz: Quiz Me", key=f"quiz_btn_{i}", use_container_width=True):
+                        st.session_state.quick_followup = "Give me 3 multiple-choice questions on this topic and wait for my answers."
+                        st.rerun()
+                with fc4:
+                    if st.button(":material/checklist: Key Points", key=f"pts_btn_{i}", use_container_width=True):
+                        st.session_state.quick_followup = "Summarize the key formulas, definitions, and exam traps in 5 crisp bullets."
+                        st.rerun()
 
 voice_html = f"""
 <div style="display:flex; align-items:center; gap:8px; margin-bottom:4px; font-family:sans-serif;">
@@ -1201,7 +1540,7 @@ components.html(voice_html, height=44)
 if st.session_state.trigger_regenerate:
     st.session_state.trigger_regenerate = False
     if messages and messages[-1]["role"] == "assistant":
-        allowed, limit_msg = check_and_consume_quota(st.session_state.auth_user, is_owner)
+        allowed, limit_msg = check_user_allowed(st.session_state.auth_user, is_owner)
         if not allowed:
             st.warning(limit_msg)
         else:
@@ -1212,47 +1551,48 @@ if st.session_state.trigger_regenerate:
                     last_user_text = m.get("content") or "Examine the attached images carefully and explain or solve the content clearly."
                     break
             with st.chat_message("assistant"):
-                with st.spinner("Regenerating..."):
-                    try:
-                        gemini_contents = build_token_efficient_contents(messages, last_user_text)
-                        response = generate_with_resilience(
-                            gemini_contents,
-                            enable_search=use_search,
-                            mode_name=st.session_state.study_mode,
-                        )
-                        bot_reply = response.text
-                        st.markdown(bot_reply)
-                        messages.append({"role": "assistant", "content": bot_reply})
-                        save_user_chats(
-                            st.session_state.auth_user,
-                            st.session_state.sessions,
-                            st.session_state.current_session_idx,
-                        )
-                        st.rerun()
-                    except APIError as e:
-                        if e.code == 429:
-                            st.warning("Rate limit reached. Try again shortly.")
-                        else:
-                            st.error(f"Error: {e}")
-                    except Exception as e:
-                        err_text = str(e)
-                        if "429" in err_text or "RESOURCE_EXHAUSTED" in err_text:
-                            st.warning("Rate limit reached. Try again shortly.")
-                        else:
-                            st.error(f"Error: {e}")
+                try:
+                    gemini_contents = build_token_efficient_contents(messages, last_user_text)
+                    bot_reply = stream_and_render_reply(
+                        gemini_contents,
+                        enable_search=use_search,
+                        mode_name=st.session_state.study_mode,
+                    )
+                    messages.append({"role": "assistant", "content": bot_reply})
+                    save_user_chats(
+                        st.session_state.auth_user,
+                        st.session_state.sessions,
+                        st.session_state.current_session_idx,
+                    )
+                    st.rerun()
+                except APIError as e:
+                    if e.code == 429:
+                        st.warning("Rate limit reached. Try again shortly.")
+                    else:
+                        st.error(f"Error: {e}")
+                except Exception as e:
+                    err_text = str(e)
+                    if "429" in err_text or "RESOURCE_EXHAUSTED" in err_text:
+                        st.warning("Rate limit reached. Try again shortly.")
+                    else:
+                        st.error(f"Error: {e}")
 
 chat_payload = st.chat_input(
-    "Message SQOODS PRIME...",
+    f"Message SQOODS PRIME, {user_display_name}...",
     accept_file="multiple",
     file_type=["png", "jpg", "jpeg", "webp"],
     key=f"chat_input_{st.session_state.input_counter}",
 )
 
-raw_text = (chat_payload.text or "").strip() if chat_payload else ""
-uploaded_files = list(chat_payload.files or []) if chat_payload else []
+queued_followup = st.session_state.quick_followup.strip()
+if queued_followup:
+    st.session_state.quick_followup = ""
+
+raw_text = queued_followup if queued_followup else ((chat_payload.text or "").strip() if chat_payload else "")
+uploaded_files = [] if queued_followup else (list(chat_payload.files or []) if chat_payload else [])
 
 if raw_text or uploaded_files:
-    allowed, limit_msg = check_and_consume_quota(st.session_state.auth_user, is_owner)
+    allowed, limit_msg = check_user_allowed(st.session_state.auth_user, is_owner)
     if not allowed:
         st.warning(limit_msg)
         st.stop()
@@ -1291,32 +1631,29 @@ if raw_text or uploaded_files:
         st.markdown(display_text)
 
     with st.chat_message("assistant"):
-        with st.spinner("Thinking deeply..."):
-            try:
-                gemini_contents = build_token_efficient_contents(messages, effective_prompt)
-                response = generate_with_resilience(
-                    gemini_contents,
-                    enable_search=use_search,
-                    mode_name=st.session_state.study_mode,
-                )
-                bot_reply = response.text
-                st.markdown(bot_reply)
-                messages.append({"role": "assistant", "content": bot_reply})
-                save_user_chats(
-                    st.session_state.auth_user,
-                    st.session_state.sessions,
-                    st.session_state.current_session_idx,
-                )
-                st.session_state.input_counter += 1
-                st.rerun()
-            except APIError as e:
-                if e.code == 429:
-                    st.warning("Rate limit reached. Try again shortly.")
-                else:
-                    st.error(f"Error: {e}")
-            except Exception as e:
-                err_text = str(e)
-                if "429" in err_text or "RESOURCE_EXHAUSTED" in err_text:
-                    st.warning("Rate limit reached. Try again shortly.")
-                else:
-                    st.error(f"Error: {e}")
+        try:
+            gemini_contents = build_token_efficient_contents(messages, effective_prompt)
+            bot_reply = stream_and_render_reply(
+                gemini_contents,
+                enable_search=use_search,
+                mode_name=st.session_state.study_mode,
+            )
+            messages.append({"role": "assistant", "content": bot_reply})
+            save_user_chats(
+                st.session_state.auth_user,
+                st.session_state.sessions,
+                st.session_state.current_session_idx,
+            )
+            st.session_state.input_counter += 1
+            st.rerun()
+        except APIError as e:
+            if e.code == 429:
+                st.warning("Rate limit reached. Try again shortly.")
+            else:
+                st.error(f"Error: {e}")
+        except Exception as e:
+            err_text = str(e)
+            if "429" in err_text or "RESOURCE_EXHAUSTED" in err_text:
+                st.warning("Rate limit reached. Try again shortly.")
+            else:
+                st.error(f"Error: {e}")
