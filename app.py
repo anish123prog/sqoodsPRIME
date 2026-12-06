@@ -525,12 +525,12 @@ def sort_sessions_keep_active(sessions: list, active_idx: int) -> tuple[list, in
 
 
 def is_study_or_info_turn(messages_list: list, assistant_idx: int) -> bool:
-    """Show Simpler / Quiz Me / Key Points only on informational/study replies, not casual/meta chat."""
+    """Show Simpler / Quiz Me / Key Points ONLY on genuine study or informational turns."""
     if assistant_idx < 0 or assistant_idx >= len(messages_list):
         return False
 
     assistant_text = (messages_list[assistant_idx].get("content") or "").strip()
-    if len(assistant_text) < 90:
+    if len(assistant_text) < 80:
         return False
 
     user_prompt = ""
@@ -545,29 +545,49 @@ def is_study_or_info_turn(messages_list: list, assistant_idx: int) -> bool:
         return True
 
     clean_q = re.sub(r"[^\w\s']", " ", user_prompt).strip()
-    casual_phrases = {
-        "hi", "hello", "hey", "hii", "yo", "sup", "good morning", "good afternoon",
-        "good evening", "good night", "thanks", "thank you", "ok", "okay", "cool",
-        "nice", "great", "bye", "goodbye", "how are you", "how r u", "whats up",
-        "what is your name", "whats your name", "who are you", "who made you",
-        "who created you", "what can you do", "tell me about yourself", "my name",
-        "what is my name", "whats my name",
-    }
-    if clean_q in casual_phrases:
+    if not clean_q:
         return False
 
-    meta_patterns = [
+    non_study_exact = {
+        "hi", "hello", "hey", "hii", "hiii", "yo", "sup",
+        "good morning", "good afternoon", "good evening", "good night",
+        "thanks", "thank you", "thx", "ok", "okay", "cool", "nice",
+        "great", "awesome", "bye", "goodbye", "see you", "how are you",
+        "how r u", "whats up", "what's up", "what is your name",
+        "whats your name", "what's your name", "who are you",
+        "who made you", "who created you", "who built you",
+        "what can you do", "tell me about yourself", "my name",
+        "what is my name", "whats my name", "what's my name",
+    }
+    if clean_q in non_study_exact:
+        return False
+
+    non_study_patterns = [
         r"\b(your|ur)\s+name\b",
+        r"\bwhat\s+is\s+my\s+name\b",
         r"\bwho\s+(are|r)\s+(you|u)\b",
         r"\bwho\s+(made|created|built)\s+(you|u)\b",
         r"\bhow\s+(are|r)\s+(you|u)\b",
-        r"\bwhat\s+is\s+my\s+name\b",
+        r"^(hi|hello|hey|yo|sup|thanks|thank you|bye|goodbye)\b",
     ]
-    for pat in meta_patterns:
+    for pat in non_study_patterns:
         if re.search(pat, clean_q):
             return False
 
-    return True
+    info_keywords = [
+        r"\bdefine\b", r"\bdefinition\b", r"\bexplain\b", r"\bwhat\s+is\b",
+        r"\bwhat\s+are\b", r"\bwhy\s+is\b", r"\bwhy\s+are\b", r"\bwhy\s+does\b",
+        r"\bhow\s+does\b", r"\bhow\s+to\b", r"\bdifference\s+between\b",
+        r"\bcompare\b", r"\bformula\b", r"\bequation\b", r"\blaw\b",
+        r"\bprinciple\b", r"\btheorem\b", r"\breaction\b", r"\bprocess\b",
+        r"\bsolve\b", r"\bcalculate\b", r"\bderive\b", r"\bexample\b",
+        r"\bsummary\b", r"\bnotes\b", r"\bchapter\b", r"\btopic\b",
+        r"\bconcept\b", r"\bhcl\b", r"\bacid\b", r"\bbase\b",
+    ]
+    if any(re.search(k, clean_q) for k in info_keywords):
+        return True
+
+    return len(clean_q.split()) >= 4
 
 
 init_db()
@@ -1014,8 +1034,7 @@ if not api_key:
 
 client = genai.Client(api_key=api_key, http_options={"api_version": "v1beta"})
 
-# Route search-grounded turns to gemini-2.5-flash-lite first, with automatic fallback to gemini-3.8-flash
-SEARCH_MODELS = ["gemini-2.5-flash-lite", "gemini-3.8-flash"]
+SEARCH_MODELS = ["gemini-3.5-flash-lite", "gemini-3.8-flash"]
 STANDARD_MODELS = ["gemini-3.8-flash", "gemini-3.5-flash-lite"]
 
 BASE_SYSTEM_PROMPT = f"""
@@ -1031,6 +1050,19 @@ You are SQOODS PRIME, an intelligent, warm, and deeply thoughtful AI assistant c
 def get_effective_system_prompt(mode_name: str) -> str:
     mode_directive = STUDY_MODES.get(mode_name, STUDY_MODES["Friendly & Deep"])
     return f"{BASE_SYSTEM_PROMPT}\n- Current Response Mode ({mode_name}): {mode_directive}"
+
+
+def build_gen_config(model_name: str, sys_prompt: str, tools_cfg, budget: int) -> types.GenerateContentConfig:
+    is_35_lite = "3.5-flash-lite" in model_name
+    use_thinking = ("3.8" in model_name) or is_35_lite
+    kwargs = {
+        "system_instruction": sys_prompt,
+        "tools": tools_cfg,
+        "thinking_config": types.ThinkingConfig(thinking_budget=budget) if use_thinking else None,
+    }
+    if not is_35_lite:
+        kwargs["temperature"] = 0.65
+    return types.GenerateContentConfig(**kwargs)
 
 
 def prepare_image_part(img_item: dict) -> types.Part:
@@ -1131,7 +1163,7 @@ def build_attempts_plan(enable_search: bool) -> list[tuple[str, list | None]]:
 
 
 def generate_with_resilience(contents_payload, enable_search: bool = True, mode_name: str = "Friendly & Deep", max_retries: int = 3):
-    """Route search-grounded turns to gemini-2.5-flash-lite and fall back to gemini-3.8-flash if throttled."""
+    """Fallback generator with retry + model/search fallback."""
     base_delay = 2
     sys_prompt = get_effective_system_prompt(mode_name)
     budget = 8192 if mode_name == "Professor Rigor" else 4096
@@ -1139,13 +1171,7 @@ def generate_with_resilience(contents_payload, enable_search: bool = True, mode_
 
     last_error = None
     for model_name, tools_cfg in attempts_plan:
-        use_thinking = "3.8" in model_name
-        config = types.GenerateContentConfig(
-            system_instruction=sys_prompt,
-            tools=tools_cfg,
-            temperature=0.65,
-            thinking_config=types.ThinkingConfig(thinking_budget=budget) if use_thinking else None,
-        )
+        config = build_gen_config(model_name, sys_prompt, tools_cfg, budget)
         for attempt in range(max_retries):
             try:
                 return client.models.generate_content(
@@ -1189,17 +1215,12 @@ def stream_and_render_reply(contents_payload, enable_search: bool, mode_name: st
     attempts_plan = build_attempts_plan(enable_search)
 
     for idx_plan, (model_name, tools_cfg) in enumerate(attempts_plan):
-        use_thinking = "3.8" in model_name
+        config = build_gen_config(model_name, sys_prompt, tools_cfg, budget)
         try:
             stream = client.models.generate_content_stream(
                 model=model_name,
                 contents=contents_payload,
-                config=types.GenerateContentConfig(
-                    system_instruction=sys_prompt,
-                    tools=tools_cfg,
-                    temperature=0.65,
-                    thinking_config=types.ThinkingConfig(thinking_budget=budget) if use_thinking else None,
-                ),
+                config=config,
             )
             for chunk in stream:
                 if chunk.text:
@@ -1211,7 +1232,7 @@ def stream_and_render_reply(contents_payload, enable_search: bool, mode_name: st
                 break
         except Exception as err:
             err_str = str(err)
-            is_retryable = any(k in err_str for k in ("429", "RESOURCE_EXHAUSTED", "503", "UNAVAILABLE"))
+            is_retryable = any(k in err_str for k in ("429", "RESOURCE_EXHAUSTED", "503", "UNAVAILABLE", "404"))
             if is_retryable and idx_plan < len(attempts_plan) - 1:
                 continue
             if not full_reply:
@@ -1256,8 +1277,8 @@ with mode_col:
 with search_col:
     use_search = st.toggle(
         ":material/search:",
-        value=True,
-        help="Google Search (routes via gemini-2.5-flash-lite with fallback to gemini-3.8-flash)",
+        value=False,
+        help="Toggle Google Search grounding",
     )
 
 current_session = st.session_state.sessions[st.session_state.current_session_idx]
@@ -1417,8 +1438,7 @@ for i, message in enumerate(messages):
             components.html(toolbar_html, height=46)
 
             if i == len(messages) - 1:
-                show_study_chips = is_study_or_info_turn(messages, i)
-                if show_study_chips:
+                if is_study_or_info_turn(messages, i):
                     fc1, fc2, fc3, fc4, _ = st.columns([1, 1, 1, 1, 4], gap="small")
                     with fc1:
                         if st.button(":material/refresh:", key=f"regen_btn_{i}", help="Retry response", use_container_width=True):
