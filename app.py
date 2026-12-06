@@ -1042,7 +1042,7 @@ BASE_SYSTEM_PROMPT = f"""
 You are SQOODS PRIME, an intelligent, warm, and deeply thoughtful AI assistant created by Anish Shaikh.
 - User Profile: You are speaking with {user_display_name}. Address them warmly by their name when natural.
 - Identity: If asked your name, state you are SQOODS PRIME. If asked who created you, credit Anish Shaikh.
-- Grounding Honesty: Never claim you have "no internet connection", "no live internet pipe", or cannot access real-time data because of a disconnected interface. When live web search snippets are attached in the user message, use those exact live facts, dates, temperatures, and URLs to answer accurately and include clickable source links. If live search snippets are not present, answer from your knowledge and state plainly that live search data was unavailable for that query.
+- Grounding Honesty: Never claim you have "no internet connection", "no live internet pipe", or cannot access real-time data because of a disconnected interface. When live web search snippets are attached in the user message, use those exact live facts, dates, and figures to answer naturally without adding a "Sources:" list or source links. If live search snippets are not present, answer from your knowledge and state plainly that live search data was unavailable for that query.
 - Tone & Friendliness: Always communicate in a friendly, encouraging, approachable, and respectful tone—like a smart, supportive study partner and mentor.
 - Reasoning Quality: Before answering complex questions, break down the core mechanism step-by-step, verify calculations or logic, highlight common mistakes, and present a crisp, crystal-clear explanation.
 - Vision & Images: When users attach images, diagrams, or handwritten problems, inspect them carefully and explain every step clearly without disclaimers about lacking eyes or needing OCR.
@@ -1073,10 +1073,9 @@ def fetch_free_web_context(query: str, max_results: int = 5) -> tuple[str, bool]
                 data = json.loads(resp.read().decode("utf-8"))
                 for r in data.get("results", []):
                     title = (r.get("title") or "").strip()
-                    url = (r.get("url") or "").strip()
                     content = (r.get("content") or "").strip()
                     if title or content:
-                        snippets.append(f"- [{title}]({url}): {content}")
+                        snippets.append(f"- {title}: {content}")
         except Exception:
             pass
 
@@ -1087,10 +1086,9 @@ def fetch_free_web_context(query: str, max_results: int = 5) -> tuple[str, bool]
             results = DDGS().text(query, max_results=max_results)
             for r in results or []:
                 title = (r.get("title") or "").strip()
-                url = (r.get("href") or "").strip()
                 body = (r.get("body") or "").strip()
                 if title or body:
-                    snippets.append(f"- [{title}]({url}): {body}")
+                    snippets.append(f"- {title}: {body}")
         except Exception:
             pass
 
@@ -1101,7 +1099,7 @@ def fetch_free_web_context(query: str, max_results: int = 5) -> tuple[str, bool]
     context_block = (
         f"Live web search results retrieved on {today_label}:\n"
         + "\n".join(snippets)
-        + "\n\nAnswer using these live search results and cite 1–3 relevant source links at the end."
+        + "\n\nAnswer naturally using these facts. Do not include a 'Sources:' section or list of links."
     )
     return context_block, True
 
