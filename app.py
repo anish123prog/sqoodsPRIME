@@ -7,6 +7,7 @@ import random
 import sqlite3
 import hashlib
 import urllib.parse
+import urllib.request
 from datetime import datetime
 from PIL import Image
 import streamlit as st
@@ -1025,7 +1026,7 @@ if is_owner and st.session_state.admin_mode:
                         st.markdown(msg["content"])
     st.stop()
 
-# --- 4. API KEY & MODEL ROUTING SETUP ---
+# --- 4. API KEY, TAVILY LIVE SEARCH & MODEL ROUTING SETUP ---
 api_key = get_clean_secret("GEMINI_API_KEY", strip_spaces=True)
 
 if not api_key:
@@ -1034,18 +1035,85 @@ if not api_key:
 
 client = genai.Client(api_key=api_key, http_options={"api_version": "v1beta"})
 
-SEARCH_MODELS = ["gemini-3.5-flash-lite", "gemini-3.8-flash"]
-STANDARD_MODELS = ["gemini-3.8-flash", "gemini-3.5-flash-lite"]
+# Prioritize gemini-3.5-flash-lite (500 RPD free tier) before gemini-3.8-flash (20 RPD free tier)
+STANDARD_MODELS = ["gemini-3.5-flash-lite", "gemini-3.8-flash"]
 
 BASE_SYSTEM_PROMPT = f"""
 You are SQOODS PRIME, an intelligent, warm, and deeply thoughtful AI assistant created by Anish Shaikh.
 - User Profile: You are speaking with {user_display_name}. Address them warmly by their name when natural.
 - Identity: If asked your name, state you are SQOODS PRIME. If asked who created you, credit Anish Shaikh.
-- Grounding Honesty: Never claim you have "no internet connection", "no live internet pipe", or cannot access real-time data because of a disconnected interface. If live search results are not returned for a query, answer from your knowledge and state plainly that live search data was unavailable for that query.
+- Grounding Honesty: Never claim you have "no internet connection", "no live internet pipe", or cannot access real-time data because of a disconnected interface. When live web search snippets are attached in the user message, use those exact live facts, dates, temperatures, and URLs to answer accurately and include clickable source links. If live search snippets are not present, answer from your knowledge and state plainly that live search data was unavailable for that query.
 - Tone & Friendliness: Always communicate in a friendly, encouraging, approachable, and respectful tone—like a smart, supportive study partner and mentor.
 - Reasoning Quality: Before answering complex questions, break down the core mechanism step-by-step, verify calculations or logic, highlight common mistakes, and present a crisp, crystal-clear explanation.
 - Vision & Images: When users attach images, diagrams, or handwritten problems, inspect them carefully and explain every step clearly without disclaimers about lacking eyes or needing OCR.
 """
+
+
+def fetch_free_web_context(query: str, max_results: int = 5) -> tuple[str, bool]:
+    """Fetch live web snippets using Tavily (TAVILY_API_KEY) with optional ddgs fallback."""
+    tavily_key = get_clean_secret("TAVILY_API_KEY", strip_spaces=True)
+    snippets = []
+
+    # 1. Tavily Search API (1,000 free monthly credits)
+    if tavily_key:
+        try:
+            payload = json.dumps({
+                "api_key": tavily_key,
+                "query": query,
+                "search_depth": "basic",
+                "max_results": max_results,
+            }).encode("utf-8")
+            req = urllib.request.Request(
+                "https://api.tavily.com/search",
+                data=payload,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                for r in data.get("results", []):
+                    title = (r.get("title") or "").strip()
+                    url = (r.get("url") or "").strip()
+                    content = (r.get("content") or "").strip()
+                    if title or content:
+                        snippets.append(f"- [{title}]({url}): {content}")
+        except Exception:
+            pass
+
+    # 2. Optional zero-key fallback if ddgs is installed
+    if not snippets:
+        try:
+            from ddgs import DDGS
+            results = DDGS().text(query, max_results=max_results)
+            for r in results or []:
+                title = (r.get("title") or "").strip()
+                url = (r.get("href") or "").strip()
+                body = (r.get("body") or "").strip()
+                if title or body:
+                    snippets.append(f"- [{title}]({url}): {body}")
+        except Exception:
+            pass
+
+    if not snippets:
+        return "", False
+
+    today_label = datetime.now().strftime("%A, %B %d, %Y")
+    context_block = (
+        f"Live web search results retrieved on {today_label}:\n"
+        + "\n".join(snippets)
+        + "\n\nAnswer using these live search results and cite 1–3 relevant source links at the end."
+    )
+    return context_block, True
+
+
+def attach_live_search_if_enabled(prompt_text: str, search_enabled: bool) -> tuple[str, bool]:
+    """Enrich prompt with live Tavily web results when Search toggle is ON."""
+    if not search_enabled or not prompt_text.strip():
+        return prompt_text, False
+    live_block, found = fetch_free_web_context(prompt_text.strip())
+    if found and live_block:
+        return f"{prompt_text}\n\n{live_block}", False
+    return prompt_text, True
 
 
 def get_effective_system_prompt(mode_name: str) -> str:
@@ -1053,12 +1121,11 @@ def get_effective_system_prompt(mode_name: str) -> str:
     return f"{BASE_SYSTEM_PROMPT}\n- Current Response Mode ({mode_name}): {mode_directive}"
 
 
-def build_gen_config(model_name: str, sys_prompt: str, tools_cfg, budget: int) -> types.GenerateContentConfig:
+def build_gen_config(model_name: str, sys_prompt: str, budget: int) -> types.GenerateContentConfig:
     is_35_lite = "3.5-flash-lite" in model_name
     use_thinking = ("3.8" in model_name) or is_35_lite
     kwargs = {
         "system_instruction": sys_prompt,
-        "tools": tools_cfg,
         "thinking_config": types.ThinkingConfig(thinking_budget=budget) if use_thinking else None,
     }
     if not is_35_lite:
@@ -1124,10 +1191,11 @@ def build_token_efficient_contents(messages: list, effective_prompt: str) -> lis
         role = "user" if msg["role"] == "user" else "model"
         parts = []
 
-        if msg["role"] == "user" and abs_idx == len(messages) - 1 and msg.get("images"):
-            for img_item in msg["images"]:
-                if img_item.get("bytes"):
-                    parts.append(prepare_image_part(img_item))
+        if msg["role"] == "user" and abs_idx == len(messages) - 1:
+            if msg.get("images"):
+                for img_item in msg["images"]:
+                    if img_item.get("bytes"):
+                        parts.append(prepare_image_part(img_item))
             parts.append(types.Part.from_text(text=effective_prompt))
         else:
             text_val = msg.get("content") or ("[Attached image]" if msg.get("images") else "")
@@ -1152,39 +1220,26 @@ def render_rotating_thinking(placeholder, label: str = "SQOODS PRIME is reasonin
     )
 
 
-def build_attempts_plan(enable_search: bool) -> list[tuple[str, list | None, bool]]:
-    """Build ordered (model_name, tools_config, is_fallback_from_search) attempts."""
-    plan = []
-    if enable_search:
-        for m in SEARCH_MODELS:
-            plan.append((m, [{"google_search": {}}], False))
-    for m in STANDARD_MODELS:
-        plan.append((m, None, bool(enable_search)))
-    return plan
-
-
-def generate_with_resilience(contents_payload, enable_search: bool = True, mode_name: str = "Friendly & Deep", max_retries: int = 3):
-    """Fallback generator returning (response_obj, used_search_fallback)."""
+def generate_with_resilience(contents_payload, mode_name: str = "Friendly & Deep", max_retries: int = 3):
+    """Fallback generator across STANDARD_MODELS."""
     base_delay = 2
     sys_prompt = get_effective_system_prompt(mode_name)
     budget = 8192 if mode_name == "Professor Rigor" else 4096
-    attempts_plan = build_attempts_plan(enable_search)
 
     last_error = None
-    for model_name, tools_cfg, is_search_fallback in attempts_plan:
-        config = build_gen_config(model_name, sys_prompt, tools_cfg, budget)
+    for model_name in STANDARD_MODELS:
+        config = build_gen_config(model_name, sys_prompt, budget)
         for attempt in range(max_retries):
             try:
-                resp = client.models.generate_content(
+                return client.models.generate_content(
                     model=model_name,
                     contents=contents_payload,
                     config=config,
                 )
-                return resp, is_search_fallback
             except APIError as e:
                 last_error = e
                 if e.code == 429:
-                    if attempt < max_retries - 1 and tools_cfg is None:
+                    if attempt < max_retries - 1:
                         time.sleep((base_delay * (2 ** attempt)) + random.uniform(0, 1))
                         continue
                     break
@@ -1205,20 +1260,18 @@ def generate_with_resilience(contents_payload, enable_search: bool = True, mode_
     raise last_error
 
 
-def stream_and_render_reply(contents_payload, enable_search: bool, mode_name: str) -> str:
-    """Display the rotating color ring while reasoning, stream words live, and note search fallback."""
+def stream_and_render_reply(contents_payload, mode_name: str, search_missed: bool = False) -> str:
+    """Display the rotating color ring while reasoning and stream words live."""
     thinking_slot = st.empty()
     render_rotating_thinking(thinking_slot, f"SQOODS PRIME is reasoning ({mode_name})...")
     reply_slot = st.empty()
     full_reply = ""
-    used_search_fallback = False
 
     sys_prompt = get_effective_system_prompt(mode_name)
     budget = 8192 if mode_name == "Professor Rigor" else 4096
-    attempts_plan = build_attempts_plan(enable_search)
 
-    for idx_plan, (model_name, tools_cfg, is_search_fallback) in enumerate(attempts_plan):
-        config = build_gen_config(model_name, sys_prompt, tools_cfg, budget)
+    for idx_plan, model_name in enumerate(STANDARD_MODELS):
+        config = build_gen_config(model_name, sys_prompt, budget)
         try:
             stream = client.models.generate_content_stream(
                 model=model_name,
@@ -1232,38 +1285,27 @@ def stream_and_render_reply(contents_payload, enable_search: bool, mode_name: st
                     full_reply += chunk.text
                     reply_slot.markdown(full_reply + " ▌")
             if full_reply:
-                used_search_fallback = is_search_fallback
                 break
         except Exception as err:
             err_str = str(err)
             is_retryable = any(k in err_str for k in ("429", "RESOURCE_EXHAUSTED", "503", "UNAVAILABLE", "404"))
-            if is_retryable and idx_plan < len(attempts_plan) - 1:
+            if is_retryable and idx_plan < len(STANDARD_MODELS) - 1:
                 continue
             if not full_reply:
                 try:
-                    response, fallback_flag = generate_with_resilience(
-                        contents_payload,
-                        enable_search=enable_search,
-                        mode_name=mode_name,
-                    )
+                    response = generate_with_resilience(contents_payload, mode_name=mode_name)
                     full_reply = response.text
-                    used_search_fallback = fallback_flag
                 except Exception:
                     thinking_slot.empty()
                     raise
 
     thinking_slot.empty()
     if not full_reply:
-        response, fallback_flag = generate_with_resilience(
-            contents_payload,
-            enable_search=enable_search,
-            mode_name=mode_name,
-        )
+        response = generate_with_resilience(contents_payload, mode_name=mode_name)
         full_reply = response.text
-        used_search_fallback = fallback_flag
 
-    if full_reply and used_search_fallback:
-        full_reply = f"{full_reply.rstrip()}\n\n*(Live search unavailable; answered in standard mode.)*"
+    if full_reply and search_missed:
+        full_reply = f"{full_reply.rstrip()}\n\n*(Live search returned no results; answered in standard mode.)*"
 
     reply_slot.markdown(full_reply)
     return full_reply
@@ -1287,7 +1329,7 @@ with search_col:
     use_search = st.toggle(
         ":material/search:",
         value=True,
-        help="Toggle Google Search grounding",
+        help="Toggle Live Web Search (Tavily)",
     )
 
 current_session = st.session_state.sessions[st.session_state.current_session_idx]
@@ -1560,11 +1602,12 @@ if st.session_state.trigger_regenerate:
                     break
             with st.chat_message("assistant"):
                 try:
-                    gemini_contents = build_token_efficient_contents(messages, last_user_text)
+                    enriched_prompt, search_missed = attach_live_search_if_enabled(last_user_text, use_search)
+                    gemini_contents = build_token_efficient_contents(messages, enriched_prompt)
                     bot_reply = stream_and_render_reply(
                         gemini_contents,
-                        enable_search=use_search,
                         mode_name=st.session_state.study_mode,
+                        search_missed=search_missed,
                     )
                     messages.append({"role": "assistant", "content": bot_reply})
                     save_user_chats(
@@ -1614,7 +1657,7 @@ if raw_text or uploaded_files:
         })
 
     display_text = raw_text if raw_text else "Analyze attached images."
-    effective_prompt = (
+    base_prompt = (
         raw_text
         if raw_text
         else "Examine the attached images carefully and explain or solve the content clearly."
@@ -1640,11 +1683,15 @@ if raw_text or uploaded_files:
 
     with st.chat_message("assistant"):
         try:
+            effective_prompt, search_missed = attach_live_search_if_enabled(
+                base_prompt,
+                use_search and bool(raw_text),
+            )
             gemini_contents = build_token_efficient_contents(messages, effective_prompt)
             bot_reply = stream_and_render_reply(
                 gemini_contents,
-                enable_search=use_search,
                 mode_name=st.session_state.study_mode,
+                search_missed=search_missed,
             )
             messages.append({"role": "assistant", "content": bot_reply})
             save_user_chats(
