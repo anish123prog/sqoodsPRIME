@@ -1041,6 +1041,7 @@ BASE_SYSTEM_PROMPT = f"""
 You are SQOODS PRIME, an intelligent, warm, and deeply thoughtful AI assistant created by Anish Shaikh.
 - User Profile: You are speaking with {user_display_name}. Address them warmly by their name when natural.
 - Identity: If asked your name, state you are SQOODS PRIME. If asked who created you, credit Anish Shaikh.
+- Grounding Honesty: Never claim you have "no internet connection", "no live internet pipe", or cannot access real-time data because of a disconnected interface. If live search results are not returned for a query, answer from your knowledge and state plainly that live search data was unavailable for that query.
 - Tone & Friendliness: Always communicate in a friendly, encouraging, approachable, and respectful tone—like a smart, supportive study partner and mentor.
 - Reasoning Quality: Before answering complex questions, break down the core mechanism step-by-step, verify calculations or logic, highlight common mistakes, and present a crisp, crystal-clear explanation.
 - Vision & Images: When users attach images, diagrams, or handwritten problems, inspect them carefully and explain every step clearly without disclaimers about lacking eyes or needing OCR.
@@ -1109,7 +1110,7 @@ def build_token_efficient_contents(messages: list, effective_prompt: str) -> lis
             if snippet:
                 role_tag = "User" if m["role"] == "user" else "Assistant"
                 digest_lines.append(f"- {role_tag}: {snippet[:140]}")
-        if digest_lines:
+        if digest_lines and recent_messages:
             digest_text = "Earlier conversation context summary:\n" + "\n".join(digest_lines)
             gemini_contents.append(
                 types.Content(role="user", parts=[types.Part.from_text(text=digest_text)])
@@ -1151,34 +1152,35 @@ def render_rotating_thinking(placeholder, label: str = "SQOODS PRIME is reasonin
     )
 
 
-def build_attempts_plan(enable_search: bool) -> list[tuple[str, list | None]]:
-    """Build ordered (model_name, tools_config) attempts with search-first and ungrounded fallback."""
+def build_attempts_plan(enable_search: bool) -> list[tuple[str, list | None, bool]]:
+    """Build ordered (model_name, tools_config, is_fallback_from_search) attempts."""
     plan = []
     if enable_search:
         for m in SEARCH_MODELS:
-            plan.append((m, [{"google_search": {}}]))
+            plan.append((m, [{"google_search": {}}], False))
     for m in STANDARD_MODELS:
-        plan.append((m, None))
+        plan.append((m, None, bool(enable_search)))
     return plan
 
 
 def generate_with_resilience(contents_payload, enable_search: bool = True, mode_name: str = "Friendly & Deep", max_retries: int = 3):
-    """Fallback generator with retry + model/search fallback."""
+    """Fallback generator returning (response_obj, used_search_fallback)."""
     base_delay = 2
     sys_prompt = get_effective_system_prompt(mode_name)
     budget = 8192 if mode_name == "Professor Rigor" else 4096
     attempts_plan = build_attempts_plan(enable_search)
 
     last_error = None
-    for model_name, tools_cfg in attempts_plan:
+    for model_name, tools_cfg, is_search_fallback in attempts_plan:
         config = build_gen_config(model_name, sys_prompt, tools_cfg, budget)
         for attempt in range(max_retries):
             try:
-                return client.models.generate_content(
+                resp = client.models.generate_content(
                     model=model_name,
                     contents=contents_payload,
                     config=config,
                 )
+                return resp, is_search_fallback
             except APIError as e:
                 last_error = e
                 if e.code == 429:
@@ -1196,7 +1198,7 @@ def generate_with_resilience(contents_payload, enable_search: bool = True, mode_
             except Exception as err:
                 last_error = err
                 err_str = str(err)
-                if "429" in err_str or "RESOURCE_EXHAUSTED" in err_str or "503" in err_str or "UNAVAILABLE" in err_str:
+                if any(k in err_str for k in ("429", "RESOURCE_EXHAUSTED", "503", "UNAVAILABLE", "404")):
                     break
                 raise
 
@@ -1204,17 +1206,18 @@ def generate_with_resilience(contents_payload, enable_search: bool = True, mode_
 
 
 def stream_and_render_reply(contents_payload, enable_search: bool, mode_name: str) -> str:
-    """Display the rotating color ring while reasoning, then stream words live with fallback."""
+    """Display the rotating color ring while reasoning, stream words live, and note search fallback."""
     thinking_slot = st.empty()
     render_rotating_thinking(thinking_slot, f"SQOODS PRIME is reasoning ({mode_name})...")
     reply_slot = st.empty()
     full_reply = ""
+    used_search_fallback = False
 
     sys_prompt = get_effective_system_prompt(mode_name)
     budget = 8192 if mode_name == "Professor Rigor" else 4096
     attempts_plan = build_attempts_plan(enable_search)
 
-    for idx_plan, (model_name, tools_cfg) in enumerate(attempts_plan):
+    for idx_plan, (model_name, tools_cfg, is_search_fallback) in enumerate(attempts_plan):
         config = build_gen_config(model_name, sys_prompt, tools_cfg, budget)
         try:
             stream = client.models.generate_content_stream(
@@ -1229,6 +1232,7 @@ def stream_and_render_reply(contents_payload, enable_search: bool, mode_name: st
                     full_reply += chunk.text
                     reply_slot.markdown(full_reply + " ▌")
             if full_reply:
+                used_search_fallback = is_search_fallback
                 break
         except Exception as err:
             err_str = str(err)
@@ -1237,24 +1241,29 @@ def stream_and_render_reply(contents_payload, enable_search: bool, mode_name: st
                 continue
             if not full_reply:
                 try:
-                    response = generate_with_resilience(
+                    response, fallback_flag = generate_with_resilience(
                         contents_payload,
                         enable_search=enable_search,
                         mode_name=mode_name,
                     )
                     full_reply = response.text
+                    used_search_fallback = fallback_flag
                 except Exception:
                     thinking_slot.empty()
                     raise
 
     thinking_slot.empty()
     if not full_reply:
-        response = generate_with_resilience(
+        response, fallback_flag = generate_with_resilience(
             contents_payload,
             enable_search=enable_search,
             mode_name=mode_name,
         )
         full_reply = response.text
+        used_search_fallback = fallback_flag
+
+    if full_reply and used_search_fallback:
+        full_reply = f"{full_reply.rstrip()}\n\n*(Live search unavailable; answered in standard mode.)*"
 
     reply_slot.markdown(full_reply)
     return full_reply
@@ -1277,7 +1286,7 @@ with mode_col:
 with search_col:
     use_search = st.toggle(
         ":material/search:",
-        value=False,
+        value=True,
         help="Toggle Google Search grounding",
     )
 
