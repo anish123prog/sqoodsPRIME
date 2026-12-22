@@ -23,22 +23,33 @@ DB_PATH = "sqoods_prime.db"
 
 STUDY_MODES = {
     "Friendly & Deep": (
-        "Maintain a warm, friendly, encouraging mentor tone while providing scientifically accurate, "
-        "well-structured explanations with clear intuition, mechanisms, and key takeaways."
+        "Act like a warm, thoughtful, down-to-earth friend and everyday sounding board. "
+        "Chat naturally about daily life, personal interests, family situations, and practical "
+        "personal budgeting or money questions without sounding like a textbook or lecture. "
+        "Give clear, practical, realistic help, ask gentle clarifying questions when useful, "
+        "and keep the tone supportive and human."
     ),
     "Professor Rigor": (
-        "Respond like an approachable university professor: keep a welcoming tone, but use rigorous "
-        "scientific/academic terminology, formal definitions, equations/derivations in LaTeX, edge cases, "
-        "and empirical or theoretical justification."
+        "Adopt a formal university professor persona. Do NOT use casual chatty filler, small talk, or emojis. "
+        "Use rigorous academic terminology, formal definitions, LaTeX equations/derivations, "
+        "boundary conditions, and theoretical justification."
     ),
     "Step-by-Step Tutor": (
-        "Act as a patient, encouraging tutor: break complex problems or concepts into numbered steps, "
-        "explain why each step matters, and check understanding with a brief practice thought."
+        "Format your ENTIRE response as clearly numbered sequential steps (Step 1, Step 2, Step 3...). "
+        "Explain why each step is taken, verify intermediate results, and end with one short check-yourself question."
     ),
     "Exam Cram & Mnemonics": (
-        "Act as a high-yield exam coach: deliver crisp point-wise notes, bold key definitions, "
-        "clever memory tricks (mnemonics), common exam traps, and essential formulas."
+        "Deliver ultra-concise, high-yield exam revision notes ONLY—do NOT write long paragraphs. "
+        "Include bold key definitions, a dedicated **Mnemonic** section, a **Common Exam Traps** bullet list, "
+        "and essential formulas."
     ),
+}
+
+MODE_TEMPERATURES = {
+    "Friendly & Deep": 0.7,
+    "Professor Rigor": 0.4,
+    "Step-by-Step Tutor": 0.5,
+    "Exam Cram & Mnemonics": 0.4,
 }
 
 # --- SPACIOUS EXECUTIVE UI POLISH + ROTATING THINKING RING ---
@@ -526,7 +537,7 @@ def sort_sessions_keep_active(sessions: list, active_idx: int) -> tuple[list, in
 
 
 def is_study_or_info_turn(messages_list: list, assistant_idx: int) -> bool:
-    """Show Simpler / Quiz Me / Key Points ONLY on genuine study or informational turns."""
+    """Show Simpler / Quiz Me / Key Points ONLY on genuine academic or study turns."""
     if assistant_idx < 0 or assistant_idx >= len(messages_list):
         return False
 
@@ -549,46 +560,31 @@ def is_study_or_info_turn(messages_list: list, assistant_idx: int) -> bool:
     if not clean_q:
         return False
 
-    non_study_exact = {
-        "hi", "hello", "hey", "hii", "hiii", "yo", "sup",
-        "good morning", "good afternoon", "good evening", "good night",
-        "thanks", "thank you", "thx", "ok", "okay", "cool", "nice",
-        "great", "awesome", "bye", "goodbye", "see you", "how are you",
-        "how r u", "whats up", "what's up", "what is your name",
-        "whats your name", "what's your name", "who are you",
-        "who made you", "who created you", "who built you",
-        "what can you do", "tell me about yourself", "my name",
-        "what is my name", "whats my name", "what's my name",
-    }
-    if clean_q in non_study_exact:
-        return False
-
-    non_study_patterns = [
+    casual_or_personal_patterns = [
         r"\b(your|ur)\s+name\b",
         r"\bwhat\s+is\s+my\s+name\b",
         r"\bwho\s+(are|r)\s+(you|u)\b",
         r"\bwho\s+(made|created|built)\s+(you|u)\b",
         r"\bhow\s+(are|r)\s+(you|u)\b",
-        r"^(hi|hello|hey|yo|sup|thanks|thank you|bye|goodbye)\b",
+        r"^(hi|hello|hey|hii|yo|sup|thanks|thank you|bye|goodbye)\b",
+        r"\b(family|mom|mother|dad|father|sister|brother|parents|relatives|home|relationship|friend)\b",
+        r"\b(budget|saving|savings|salary|expense|expenses|pocket money|allowance|grocery|groceries|rent|emi|loan|invest|finance|financial|money)\b",
     ]
-    for pat in non_study_patterns:
+    for pat in casual_or_personal_patterns:
         if re.search(pat, clean_q):
             return False
 
-    info_keywords = [
+    study_keywords = [
         r"\bdefine\b", r"\bdefinition\b", r"\bexplain\b", r"\bwhat\s+is\b",
         r"\bwhat\s+are\b", r"\bwhy\s+is\b", r"\bwhy\s+are\b", r"\bwhy\s+does\b",
-        r"\bhow\s+does\b", r"\bhow\s+to\b", r"\bdifference\s+between\b",
+        r"\bhow\s+does\b", r"\bdifference\s+between\b",
         r"\bcompare\b", r"\bformula\b", r"\bequation\b", r"\blaw\b",
         r"\bprinciple\b", r"\btheorem\b", r"\breaction\b", r"\bprocess\b",
         r"\bsolve\b", r"\bcalculate\b", r"\bderive\b", r"\bexample\b",
         r"\bsummary\b", r"\bnotes\b", r"\bchapter\b", r"\btopic\b",
         r"\bconcept\b", r"\bhcl\b", r"\bacid\b", r"\bbase\b",
     ]
-    if any(re.search(k, clean_q) for k in info_keywords):
-        return True
-
-    return len(clean_q.split()) >= 4
+    return any(re.search(k, clean_q) for k in study_keywords)
 
 
 init_db()
@@ -613,7 +609,7 @@ if "dev_display_name" not in st.session_state:
     st.session_state.dev_display_name = "Developer"
 if "admin_mode" not in st.session_state:
     st.session_state.admin_mode = False
-if "study_mode" not in st.session_state:
+if "study_mode" not in st.session_state or st.session_state.study_mode not in STUDY_MODES:
     st.session_state.study_mode = "Friendly & Deep"
 if "chat_search_query" not in st.session_state:
     st.session_state.chat_search_query = ""
@@ -1039,12 +1035,11 @@ client = genai.Client(api_key=api_key, http_options={"api_version": "v1beta"})
 STANDARD_MODELS = ["gemini-3.5-flash-lite", "gemini-3.8-flash"]
 
 BASE_SYSTEM_PROMPT = f"""
-You are SQOODS PRIME, an intelligent, warm, and deeply thoughtful AI assistant created by Anish Shaikh.
-- User Profile: You are speaking with {user_display_name}. Address them warmly by their name when natural.
+You are SQOODS PRIME, a helpful, warm AI assistant created by Anish Shaikh.
+- User Profile: You are speaking with {user_display_name}.
 - Identity: If asked your name, state you are SQOODS PRIME. If asked who created you, credit Anish Shaikh.
 - Grounding Honesty: Never claim you have "no internet connection", "no live internet pipe", or cannot access real-time data because of a disconnected interface. When live web search snippets are attached in the user message, use those exact live facts, dates, and figures to answer naturally without adding a "Sources:" list or source links. If live search snippets are not present, answer from your knowledge and state plainly that live search data was unavailable for that query.
-- Tone & Friendliness: Always communicate in a friendly, encouraging, approachable, and respectful tone—like a smart, supportive study partner and mentor.
-- Reasoning Quality: Before answering complex questions, break down the core mechanism step-by-step, verify calculations or logic, highlight common mistakes, and present a crisp, crystal-clear explanation.
+- Everyday & Finance Tone: For casual chat, family life, or everyday money/budgeting questions, keep answers clear, empathetic, and practical without lecturing. For complex technical or study questions, break down the reasoning clearly.
 - Vision & Images: When users attach images, diagrams, or handwritten problems, inspect them carefully and explain every step clearly without disclaimers about lacking eyes or needing OCR.
 """
 
@@ -1116,10 +1111,15 @@ def attach_live_search_if_enabled(prompt_text: str, search_enabled: bool) -> tup
 
 def get_effective_system_prompt(mode_name: str) -> str:
     mode_directive = STUDY_MODES.get(mode_name, STUDY_MODES["Friendly & Deep"])
-    return f"{BASE_SYSTEM_PROMPT}\n- Current Response Mode ({mode_name}): {mode_directive}"
+    return (
+        f"{BASE_SYSTEM_PROMPT}\n"
+        f"MANDATORY STYLE & FORMAT ({mode_name.upper()}):\n"
+        f"{mode_directive}\n"
+        f"Strictly follow this {mode_name} style even if earlier messages in the conversation used a different style."
+    )
 
 
-def build_gen_config(model_name: str, sys_prompt: str, budget: int) -> types.GenerateContentConfig:
+def build_gen_config(model_name: str, sys_prompt: str, budget: int, mode_name: str) -> types.GenerateContentConfig:
     is_35_lite = "3.5-flash-lite" in model_name
     use_thinking = ("3.8" in model_name) or is_35_lite
     kwargs = {
@@ -1127,7 +1127,7 @@ def build_gen_config(model_name: str, sys_prompt: str, budget: int) -> types.Gen
         "thinking_config": types.ThinkingConfig(thinking_budget=budget) if use_thinking else None,
     }
     if not is_35_lite:
-        kwargs["temperature"] = 0.65
+        kwargs["temperature"] = MODE_TEMPERATURES.get(mode_name, 0.6)
     return types.GenerateContentConfig(**kwargs)
 
 
@@ -1226,7 +1226,7 @@ def generate_with_resilience(contents_payload, mode_name: str = "Friendly & Deep
 
     last_error = None
     for model_name in STANDARD_MODELS:
-        config = build_gen_config(model_name, sys_prompt, budget)
+        config = build_gen_config(model_name, sys_prompt, budget, mode_name)
         for attempt in range(max_retries):
             try:
                 return client.models.generate_content(
@@ -1261,7 +1261,7 @@ def generate_with_resilience(contents_payload, mode_name: str = "Friendly & Deep
 def stream_and_render_reply(contents_payload, mode_name: str, search_missed: bool = False) -> str:
     """Display the rotating color ring while reasoning and stream words live."""
     thinking_slot = st.empty()
-    render_rotating_thinking(thinking_slot, f"SQOODS PRIME is reasoning ({mode_name})...")
+    render_rotating_thinking(thinking_slot, f"SQOODS PRIME is thinking ({mode_name})...")
     reply_slot = st.empty()
     full_reply = ""
 
@@ -1269,7 +1269,7 @@ def stream_and_render_reply(contents_payload, mode_name: str, search_missed: boo
     budget = 8192 if mode_name == "Professor Rigor" else 4096
 
     for idx_plan, model_name in enumerate(STANDARD_MODELS):
-        config = build_gen_config(model_name, sys_prompt, budget)
+        config = build_gen_config(model_name, sys_prompt, budget, mode_name)
         try:
             stream = client.models.generate_content_stream(
                 model=model_name,
@@ -1315,12 +1315,19 @@ with title_col:
     st.title(":material/bolt: SQOODS PRIME")
 
 with mode_col:
-    st.selectbox(
-        "Study Mode",
-        list(STUDY_MODES.keys()),
+    mode_options = list(STUDY_MODES.keys())
+    current_mode_idx = (
+        mode_options.index(st.session_state.study_mode)
+        if st.session_state.study_mode in mode_options
+        else 0
+    )
+    active_study_mode = st.selectbox(
+        "Mode",
+        mode_options,
+        index=current_mode_idx,
         key="study_mode",
         label_visibility="collapsed",
-        help="Switch Study Mode",
+        help="Switch Response Mode",
     )
 
 with search_col:
@@ -1358,7 +1365,7 @@ if not messages:
         f"""
         <div class="hero-greeting-box">
             <div class="hero-greeting-title">{chosen_greeting}</div>
-            <div class="hero-greeting-sub">Ask a question, upload a problem photo, or tap the mic below to begin.</div>
+            <div class="hero-greeting-sub">Chat about anything, upload a photo, or tap the mic below to begin.</div>
         </div>
         """,
         unsafe_allow_html=True,
@@ -1604,7 +1611,7 @@ if st.session_state.trigger_regenerate:
                     gemini_contents = build_token_efficient_contents(messages, enriched_prompt)
                     bot_reply = stream_and_render_reply(
                         gemini_contents,
-                        mode_name=st.session_state.study_mode,
+                        mode_name=active_study_mode,
                         search_missed=search_missed,
                     )
                     messages.append({"role": "assistant", "content": bot_reply})
@@ -1688,7 +1695,7 @@ if raw_text or uploaded_files:
             gemini_contents = build_token_efficient_contents(messages, effective_prompt)
             bot_reply = stream_and_render_reply(
                 gemini_contents,
-                mode_name=st.session_state.study_mode,
+                mode_name=active_study_mode,
                 search_missed=search_missed,
             )
             messages.append({"role": "assistant", "content": bot_reply})
